@@ -18,12 +18,13 @@ import httpx
 import numpy as np
 from openai import AsyncOpenAI
 from telegram import (
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaDocument,
     InputMediaPhoto,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
+    MenuButtonCommands,
+    ReplyKeyboardRemove,
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
@@ -118,11 +119,6 @@ TARGET_ENGINES = {
     "nb": "NanoBanana",
     "gpt": "GPT Image",
 }
-
-BTN_MODE_GEN = "🎨 Генерация фото"
-BTN_MODE_PROMPT = "✍️ Промпт по фото"
-BTN_REFS = "👤 Персонажи"
-BTN_SETTINGS = "⚙️ Настройки"
 
 
 # =========================
@@ -311,7 +307,6 @@ def compress_character_ref_jpeg(img_bytes: bytes, max_side: int = 1536, quality:
     if img is None:
         return img_bytes
 
-    # Если PNG с альфа-каналом — накладываем на белый фон перед конвертацией в JPEG
     if img.ndim == 3 and img.shape[2] == 4:
         alpha = img[:, :, 3:4].astype(np.float32) / 255.0
         bgr = img[:, :, :3].astype(np.float32)
@@ -633,8 +628,8 @@ async def generate_one_image_for_model(
     if not all_refs:
         gen_attempts = [
             {"prompt": prompt_exact, "size": exact_size, "extra_body": {"aspect_ratio": ratio_key}},
-            {"prompt": prompt_exact, "extra_body": {"aspect_ratio": ratio_key}},  # aspect_ratio БЕЗ size
-            {"prompt": prompt_fallback, "size": fallback_size},                   # мягкий fallback
+            {"prompt": prompt_exact, "extra_body": {"aspect_ratio": ratio_key}},
+            {"prompt": prompt_fallback, "size": fallback_size},
         ]
         last_exc: Optional[Exception] = None
         for idx, params in enumerate(gen_attempts):
@@ -661,14 +656,14 @@ async def generate_one_image_for_model(
     alt_field = "image" if primary_field == "image[]" else "image[]"
 
     edit_attempts: List[Tuple[str, Optional[str], Optional[str], str]] = [
-        (prompt_exact, exact_size, ratio_key, primary_field),       # 1) точный size + aspect_ratio
-        (prompt_exact, None, ratio_key, primary_field),             # 2) aspect_ratio БЕЗ size
-        (prompt_fallback, fallback_size, None, primary_field),      # 3) fallback_size + пропорция в промпте
+        (prompt_exact, exact_size, ratio_key, primary_field),
+        (prompt_exact, None, ratio_key, primary_field),
+        (prompt_fallback, fallback_size, None, primary_field),
     ]
     if len(all_refs) > 1:
         edit_attempts.extend([
-            (prompt_exact, None, ratio_key, alt_field),             # 4) alt field: aspect_ratio БЕЗ size
-            (prompt_fallback, fallback_size, None, alt_field),      # 5) alt field: fallback_size
+            (prompt_exact, None, ratio_key, alt_field),
+            (prompt_fallback, fallback_size, None, alt_field),
         ])
 
     last_status = 0
@@ -692,7 +687,6 @@ async def generate_one_image_for_model(
 
         raise RuntimeError(f"HTTP {status}: {last_err_txt}")
 
-    # Если все варианты /images/edits вернули 400/422 — пробуем /chat/completions
     try:
         return await _call_chat_image_endpoint(model_id, prompt_fallback, all_refs, ratio_key)
     except Exception:
@@ -864,7 +858,6 @@ async def generate_universal_prompt(
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             err_msg = short_err(exc)
-            # Страховка: модели GPT-6 на rout.my иногда отклоняют temperature (400)
             if status == 400 or "temperature" in err_msg.lower():
                 logger.warning(
                     "Writer %s returned 400/temperature error (%s), retrying without temperature",
@@ -892,55 +885,100 @@ async def generate_universal_prompt(
 
 
 # =========================
-# КЛАВИАТУРЫ И ИНТЕРФЕЙС
+# ЧИСТЫЙ ИНТЕРФЕЙС (ЭКРАНЫ И КНОПКИ)
 # =========================
-def main_reply_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        [
-            [KeyboardButton(BTN_MODE_GEN), KeyboardButton(BTN_MODE_PROMPT)],
-            [KeyboardButton(BTN_REFS), KeyboardButton(BTN_SETTINGS)],
-        ],
-        resize_keyboard=True,
-    )
-
-
-def format_status_summary() -> str:
-    mode_txt = "🎨 Генерация фото" if STATE["mode"] == "gen" else "✍️ Промпт по фото (для канала)"
-    model_lbl = IMAGE_MODELS[STATE["image_model"]]["label"]
-    ratio = STATE["aspect_ratio"]
-    cnt = STATE["count"]
-    png_txt = "ВКЛ" if STATE["auto_png"] else "ВЫКЛ"
-    writer_lbl = WRITER_MODELS[STATE["writer"]]["label"]
-    eng_lbl = TARGET_ENGINES[STATE["target_engine"]]
-    lang_lbl = "🇬🇧 EN" if STATE["prompt_lang"] == "en" else "🇷🇺 RU"
-
-    selected_names = [
+def selected_chars_str() -> str:
+    names = [
         STATE["refs"][rid]["name"]
         for rid in STATE["selected_refs"]
         if rid in STATE["refs"]
     ]
-    chars_txt = ", ".join(html.escape(n) for n in selected_names) if selected_names else "не выбраны"
-    temp_txt = f"\n🖼 Временные рефы в буфере: <b>{len(TEMP_REFS)}</b> шт. (/clear — очистить)" if TEMP_REFS else ""
+    return ", ".join(html.escape(n) for n in names) if names else "нет"
+
+
+def format_main_menu_text() -> str:
+    mode_lbl = "🎨 Генерация фото" if STATE["mode"] == "gen" else "✍️ Промпт по фото"
+    model_lbl = IMAGE_MODELS[STATE["image_model"]]["label"]
+    writer_lbl = WRITER_MODELS[STATE["writer"]]["label"]
+    eng_lbl = TARGET_ENGINES[STATE["target_engine"]]
+    lang_lbl = STATE["prompt_lang"].upper()
+    temp_line = f"\n🖼 Временных рефов в буфере: <b>{len(TEMP_REFS)}</b> (/clear)" if TEMP_REFS else ""
 
     return (
-        f"⚙️ <b>Студия · Текущие настройки</b>\n\n"
-        f"Режим: <b>{mode_txt}</b>\n"
-        f"Фото-модель: <b>{model_lbl}</b> | Формат: <b>{ratio}</b>\n"
-        f"Количество: <b>x{cnt}</b> | +PNG файл: <b>{png_txt}</b>\n"
-        f"Пишет промпты: <b>{writer_lbl}</b> → <b>{eng_lbl}</b> ({lang_lbl})\n"
-        f"👤 Персонажи: <b>{chars_txt}</b>"
-        f"{temp_txt}"
+        f"🛋 <b>АртСтудия на диване</b>\n\n"
+        f"Активный режим: <b>{mode_lbl}</b>\n"
+        f"Фото: <b>{model_lbl}</b> · <b>{STATE['aspect_ratio']}</b> · <b>x{STATE['count']}</b>\n"
+        f"Промпты: <b>{writer_lbl}</b> → <b>{eng_lbl}</b> ({lang_lbl})\n"
+        f"👤 Персонажи: <b>{selected_chars_str()}</b>"
+        f"{temp_line}\n\n"
+        f"<i>Выбери раздел ниже или сразу отправляй фото / промпт в чат.</i>"
     )
 
 
-def settings_inline_keyboard() -> InlineKeyboardMarkup:
+def format_gen_screen_text() -> str:
+    model_lbl = IMAGE_MODELS[STATE["image_model"]]["label"]
+    png_txt = "ВКЛ" if STATE["auto_png"] else "ВЫКЛ"
+    temp_line = f"\n🖼 В буфере временных рефов: <b>{len(TEMP_REFS)}</b> (/clear)" if TEMP_REFS else ""
+
+    return (
+        f"🎨 <b>Генерация фото</b>\n\n"
+        f"Модель: <b>{model_lbl}</b> · Формат: <b>{STATE['aspect_ratio']}</b>\n"
+        f"Кадров: <b>x{STATE['count']}</b> · +PNG файл: <b>{png_txt}</b>\n"
+        f"👤 Персонажи: <b>{selected_chars_str()}</b>"
+        f"{temp_line}\n\n"
+        f"<i>Отправь промпт текстом или фото/альбом до 10 шт. (с подписью или без).</i>"
+    )
+
+
+def format_prompt_screen_text() -> str:
+    writer_lbl = WRITER_MODELS[STATE["writer"]]["label"]
+    eng_lbl = TARGET_ENGINES[STATE["target_engine"]]
+    lang_lbl = "🇬🇧 EN" if STATE["prompt_lang"] == "en" else "🇷🇺 RU"
+
+    return (
+        f"✍️ <b>Промпт по фото (для канала)</b>\n\n"
+        f"Пишет: <b>{writer_lbl}</b> · Под: <b>{eng_lbl}</b>\n"
+        f"Язык: <b>{lang_lbl}</b> · Формат: <b>{STATE['aspect_ratio']}</b>\n\n"
+        f"<i>Отправь фото-референс (при желании добавь короткое пожелание в подписи).</i>"
+    )
+
+
+def format_refs_screen_text() -> str:
+    sel_cnt = len(STATE["selected_refs"])
+    if not STATE["refs"]:
+        return (
+            "👤 <b>Постоянные персонажи</b>\n\n"
+            "Пока никого нет. Пришли фото с подписью <code>/addref Имя</code> "
+            "(или ответь этой командой на фото)."
+        )
+    return (
+        f"👤 <b>Постоянные персонажи</b> (выбрано: {sel_cnt})\n\n"
+        f"Отметь галочками героев — бот сам прикрепит их фото и пропишет имена в промпте.\n"
+        f"<i>Добавить: фото + <code>/addref Имя</code> · Удалить: <code>/delref Имя</code></i>"
+    )
+
+
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    sel_cnt = len(STATE["selected_refs"])
+    gen_mark = "• " if STATE["mode"] == "gen" else ""
+    pr_mark = "• " if STATE["mode"] == "prompt" else ""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"{gen_mark}🎨 Генерация фото", callback_data="nav:gen"),
+            InlineKeyboardButton(f"{pr_mark}✍️ Промпт по фото", callback_data="nav:prompt"),
+        ],
+        [
+            InlineKeyboardButton(f"👤 Персонажи ({sel_cnt})", callback_data="nav:refs"),
+            InlineKeyboardButton("✖️ Закрыть", callback_data="nav:close"),
+        ],
+    ])
+
+
+def gen_settings_keyboard() -> InlineKeyboardMarkup:
     cur_m = STATE["image_model"]
     cur_r = STATE["aspect_ratio"]
     cnt = STATE["count"]
     png = "ВКЛ" if STATE["auto_png"] else "ВЫКЛ"
-    writer_lbl = WRITER_MODELS[STATE["writer"]]["label"]
-    eng_lbl = TARGET_ENGINES[STATE["target_engine"]]
-    lang_lbl = "🇬🇧 EN" if STATE["prompt_lang"] == "en" else "🇷🇺 RU"
     sel_cnt = len(STATE["selected_refs"])
 
     def m_btn(key: str) -> InlineKeyboardButton:
@@ -957,24 +995,66 @@ def settings_inline_keyboard() -> InlineKeyboardMarkup:
         [r_btn("1:1"), r_btn("4:3"), r_btn("16:9")],
         [
             InlineKeyboardButton(f"🖼 x{cnt} фото", callback_data="set:toggle:count"),
-            InlineKeyboardButton(f"📎 +PNG файл: {png}", callback_data="set:toggle:png"),
+            InlineKeyboardButton(f"📎 +PNG: {png}", callback_data="set:toggle:png"),
         ],
         [
-            InlineKeyboardButton(f"✍️ Пишет: {writer_lbl}", callback_data="set:toggle:writer"),
-            InlineKeyboardButton(f"🎯 Стиль: {eng_lbl}", callback_data="set:toggle:engine"),
+            InlineKeyboardButton(f"👤 Персонажи ({sel_cnt})", callback_data="nav:refs"),
         ],
+        [
+            InlineKeyboardButton("← Назад", callback_data="nav:main"),
+            InlineKeyboardButton("✖️ Закрыть", callback_data="nav:close"),
+        ],
+    ])
+
+
+def prompt_settings_keyboard() -> InlineKeyboardMarkup:
+    cur_w = STATE["writer"]
+    cur_e = STATE["target_engine"]
+    cur_l = STATE["prompt_lang"]
+    cur_r = STATE["aspect_ratio"]
+
+    def w_btn(key: str) -> InlineKeyboardButton:
+        mark = "• " if cur_w == key else ""
+        return InlineKeyboardButton(f"{mark}✍️ {WRITER_MODELS[key]['label']}", callback_data=f"set:writer:{key}")
+
+    def e_btn(key: str) -> InlineKeyboardButton:
+        mark = "• " if cur_e == key else ""
+        return InlineKeyboardButton(f"{mark}🎯 {TARGET_ENGINES[key]}", callback_data=f"set:engine:{key}")
+
+    lang_lbl = "🇬🇧 EN" if cur_l == "en" else "🇷🇺 RU"
+
+    return InlineKeyboardMarkup([
+        [w_btn("gemini"), w_btn("gpt")],
+        [e_btn("nb"), e_btn("gpt")],
         [
             InlineKeyboardButton(f"Язык: {lang_lbl}", callback_data="set:toggle:lang"),
-            InlineKeyboardButton(f"👤 Персонажи ({sel_cnt})", callback_data="open:refs"),
+            InlineKeyboardButton(f"📐 Формат: {cur_r}", callback_data="nav:pr_ratio"),
         ],
+        [
+            InlineKeyboardButton("← Назад", callback_data="nav:main"),
+            InlineKeyboardButton("✖️ Закрыть", callback_data="nav:close"),
+        ],
+    ])
+
+
+def prompt_ratio_keyboard() -> InlineKeyboardMarkup:
+    cur_r = STATE["aspect_ratio"]
+
+    def r_btn(key: str) -> InlineKeyboardButton:
+        mark = "• " if cur_r == key else ""
+        return InlineKeyboardButton(f"{mark}{key}", callback_data=f"set:pr_ratio:{key}")
+
+    return InlineKeyboardMarkup([
+        [r_btn("9:16"), r_btn("3:4"), r_btn("2:3")],
+        [r_btn("1:1"), r_btn("4:3"), r_btn("16:9")],
+        [InlineKeyboardButton("← Назад", callback_data="nav:prompt")],
     ])
 
 
 def refs_inline_keyboard() -> InlineKeyboardMarkup:
     rows = []
-    refs_items = list(STATE["refs"].items())
     row = []
-    for rid, info in refs_items:
+    for rid, info in STATE["refs"].items():
         checked = "✅" if rid in STATE["selected_refs"] else "⬜"
         row.append(InlineKeyboardButton(f"{checked} {info['name']}", callback_data=f"ref:tog:{rid}"))
         if len(row) == 2:
@@ -983,11 +1063,13 @@ def refs_inline_keyboard() -> InlineKeyboardMarkup:
     if row:
         rows.append(row)
 
-    controls = []
     if STATE["selected_refs"]:
-        controls.append(InlineKeyboardButton("🧹 Снять выбор", callback_data="ref:clear"))
-    controls.append(InlineKeyboardButton("⚙️ Настройки", callback_data="open:settings"))
-    rows.append(controls)
+        rows.append([InlineKeyboardButton("🧹 Снять выбор", callback_data="ref:clear")])
+
+    rows.append([
+        InlineKeyboardButton("← Назад", callback_data="nav:main"),
+        InlineKeyboardButton("✖️ Закрыть", callback_data="nav:close"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -996,29 +1078,27 @@ def result_inline_keyboard(gen_id: str, batch_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(f"🔄 Ещё {cnt}", callback_data=f"gen:again:{gen_id}"),
-            InlineKeyboardButton("📎 PNG без сжатия", callback_data=f"gen:png:{batch_id}"),
-        ],
-        [
-            InlineKeyboardButton("👤 Персонажи", callback_data="open:refs"),
-            InlineKeyboardButton("⚙️ Модель / Формат", callback_data="open:settings"),
+            InlineKeyboardButton("📎 PNG", callback_data=f"gen:png:{batch_id}"),
+            InlineKeyboardButton("⚙️ Настройки", callback_data="open:gen"),
         ],
     ])
 
 
 def prompt_inline_keyboard(pid: str, cur_writer: str, cur_engine: str) -> InlineKeyboardMarkup:
     other_writer = "GPT" if cur_writer == "gemini" else "Gemini"
-    other_engine = "GPT Image" if cur_engine == "nb" else "NanoBanana"
+    other_engine = "GPT Image" if cur_engine == "nb" else "NB"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🧪 Тест на выбранных", callback_data=f"pr:test:{pid}"),
-            InlineKeyboardButton("🎨 Рисовать с нуля", callback_data=f"pr:scratch:{pid}"),
+            InlineKeyboardButton("🎨 С нуля", callback_data=f"pr:scratch:{pid}"),
         ],
         [
-            InlineKeyboardButton(f"🔄 Переписать через {other_writer}", callback_data=f"pr:rw:{pid}"),
-        ],
-        [
+            InlineKeyboardButton(f"🔄 Через {other_writer}", callback_data=f"pr:rw:{pid}"),
             InlineKeyboardButton(f"🔁 Под {other_engine}", callback_data=f"pr:eng:{pid}"),
+        ],
+        [
             InlineKeyboardButton("👤 Персонажи", callback_data="open:refs"),
+            InlineKeyboardButton("⚙️ Настройки", callback_data="open:prompt"),
         ],
     ])
 
@@ -1076,13 +1156,13 @@ async def run_image_generation(
         if named_refs:
             parts.append("👤 " + ", ".join(n for n, _ in named_refs))
         if extra_refs:
-            parts.append(f"🖼 +{len(extra_refs)} разовых")
+            parts.append(f"🖼 +{len(extra_refs)}")
         ref_info = " · " + " ".join(parts)
 
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
         text=(
-            f"🎨 Генерирую <b>{count}</b> фото через <b>{model_lbl}</b> ({ratio_key})"
+            f"🎨 Генерирую <b>{count}</b> фото · <b>{model_lbl}</b> ({ratio_key})"
             f"{html.escape(ref_info)}...{warn_trim}"
         ),
         parse_mode=ParseMode.HTML,
@@ -1224,7 +1304,7 @@ async def send_formatted_prompt(
     lang_lbl = "EN" if lang == "en" else "RU"
     header = (
         f"✍️ <b>Готовый промпт</b> ({html.escape(writer_used_label)} → {eng_lbl} · {lang_lbl} · {ratio_key})\n"
-        f"<i>Нажми на блок кода ниже, чтобы скопировать одним тапом:</i>\n\n"
+        f"<i>Нажми на код, чтобы скопировать одним тапом:</i>\n\n"
     )
     kb = prompt_inline_keyboard(pid, writer_key, target_engine)
 
@@ -1325,60 +1405,64 @@ async def run_prompt_writing(
 
 
 # =========================
-# КОМАНДЫ
+# КОМАНДЫ (ВЫЗЫВАЮТСЯ ЧЕРЕЗ «≡ МЕНЮ»)
 # =========================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_allowed(update):
         return
-    text = (
-        "Привет! 💛 Твоя личная фотостудия и генератор универсальных промптов запущены.\n\n"
-        "<b>Два режима (переключай кнопками снизу):</b>\n"
-        "• 🎨 <b>Генерация фото</b> — текст, выбранные персонажи, разовое фото или альбом до 10 рефов.\n"
-        "• ✍️ <b>Промпт по фото</b> — кидай референс (можно с пожеланием в подписи), и я напишу универсальный промпт в блоке кода для копирования одним тапом.\n\n"
-        "<b>Команды библиотеки персонажей и бэкапа:</b>\n"
-        "• Фото с подписью <code>/addref Имя</code> — сохранить/обновить персонажа\n"
-        "• <code>/refs</code> — выбор персонажей галочками\n"
-        "• <code>/delref Имя</code> — удалить персонажа\n"
-        "• <code>/backup</code> — скачать ZIP-архив всех настроек и фото персонажей (отправь ZIP обратно в чат для восстановления)\n"
-        "• <code>/clear</code> — очистить временные фото из буфера\n\n"
-        + format_status_summary()
-    )
-    await update.message.reply_text(
-        text,
+    # Убираем старую нижнюю клавиатуру, если она осталась от прошлой версии
+    clean_msg = await update.message.reply_text(
+        "Привет! 💛 Все разделы теперь в синей кнопке <b>«≡ Меню»</b> слева от поля ввода.",
         parse_mode=ParseMode.HTML,
-        reply_markup=main_reply_keyboard(),
+        reply_markup=ReplyKeyboardRemove(),
     )
     await update.message.reply_text(
-        "Быстрая панель настроек:",
-        reply_markup=settings_inline_keyboard(),
+        format_main_menu_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(),
     )
+    _ = clean_msg
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_allowed(update):
         return
     await update.message.reply_text(
-        format_status_summary(),
+        format_main_menu_text(),
         parse_mode=ParseMode.HTML,
-        reply_markup=settings_inline_keyboard(),
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+async def cmd_gen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await ensure_allowed(update):
+        return
+    STATE["mode"] = "gen"
+    await save_state()
+    await update.message.reply_text(
+        format_gen_screen_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=gen_settings_keyboard(),
+    )
+
+
+async def cmd_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await ensure_allowed(update):
+        return
+    STATE["mode"] = "prompt"
+    await save_state()
+    await update.message.reply_text(
+        format_prompt_screen_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=prompt_settings_keyboard(),
     )
 
 
 async def cmd_refs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_allowed(update):
         return
-    if not STATE["refs"]:
-        await update.message.reply_text(
-            "👤 Библиотека персонажей пока пуста.\n\n"
-            "Отправь фото с подписью <code>/addref Имя</code> (или ответь этой командой на уже отправленное фото).",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    sel_cnt = len(STATE["selected_refs"])
     await update.message.reply_text(
-        f"👤 <b>Постоянные персонажи</b> (выбрано: {sel_cnt})\n"
-        f"Отметь галочками нужных героев — они будут автоматически прикрепляться к генерациям:",
+        format_refs_screen_text(),
         parse_mode=ParseMode.HTML,
         reply_markup=refs_inline_keyboard(),
     )
@@ -1391,7 +1475,7 @@ async def cmd_addref_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     name = " ".join(context.args).strip()
     if not name:
         await update.message.reply_text(
-            "Укажи имя: отправь фото с подписью <code>/addref Имя</code> или ответь этой командой на фото.",
+            "Отправь фото с подписью <code>/addref Имя</code> или ответь этой командой на фото.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1399,7 +1483,7 @@ async def cmd_addref_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     reply = update.message.reply_to_message
     if not reply:
         await update.message.reply_text(
-            "Прикрепи фото прямо с подписью <code>/addref Имя</code> или ответь этой командой на фото.",
+            "Прикрепи фото с подписью <code>/addref Имя</code> или ответь этой командой на фото.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1421,7 +1505,6 @@ async def save_character_ref(name: str, img_bytes: bytes, message) -> None:
     existing_rid = find_ref_by_name(clean_name)
     rid = existing_rid or uuid.uuid4().hex[:8]
 
-    # Компактный JPEG (max_side=1536, quality=90), чтобы архив /backup не превышал лимит 20 МБ
     data = compress_character_ref_jpeg(img_bytes, max_side=1536, quality=90)
     filename = f"ref_{rid}.jpg"
 
@@ -1438,8 +1521,7 @@ async def save_character_ref(name: str, img_bytes: bytes, message) -> None:
     size_kb = max(1, len(data) // 1024)
     action = "обновлён" if existing_rid else "сохранён"
     await message.reply_text(
-        f"✅ Персонаж <b>{html.escape(clean_name)}</b> {action} ({size_kb} КБ)!\n"
-        f"Выбрать его можно в меню «👤 Персонажи» (/refs).",
+        f"✅ Персонаж <b>{html.escape(clean_name)}</b> {action} ({size_kb} КБ).",
         parse_mode=ParseMode.HTML,
         reply_markup=refs_inline_keyboard(),
     )
@@ -1476,9 +1558,7 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     cnt = len(TEMP_REFS)
     TEMP_REFS.clear()
-    await update.message.reply_text(
-        f"🧹 Буфер временных рефов очищен (было: {cnt})."
-    )
+    await update.message.reply_text(f"🧹 Буфер временных рефов очищен (было: {cnt}).")
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1499,7 +1579,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ts = datetime.now().strftime("%Y%m%d_%H%M")
     fname = f"photostudio_backup_{ts}.zip"
     warn = (
-        "\n⚠️ <b>Внимание:</b> размер архива больше 20 МБ — Telegram не даст боту скачать его обратно при восстановлении. Удали лишних персонажей через /delref."
+        "\n⚠️ <b>Внимание:</b> размер архива больше 20 МБ — Telegram не даст боту скачать его обратно. Удали лишних персонажей через /delref."
         if zip_size_mb > 20.0
         else ""
     )
@@ -1509,7 +1589,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         caption=(
             f"📦 <b>Бэкап готов</b> ({zip_size_mb:.2f} МБ)\n"
             f"Персонажей в архиве: <b>{len(STATE['refs'])}</b>\n"
-            f"<i>После пересборки Bothost просто отправь этот ZIP-файл обратно в чат.</i>"
+            f"<i>После пересборки Bothost просто отправь этот ZIP обратно в чат.</i>"
             f"{warn}"
         ),
         parse_mode=ParseMode.HTML,
@@ -1542,7 +1622,7 @@ async def handle_zip_restore(update: Update, context: ContextTypes.DEFAULT_TYPE)
         size_mb = doc.file_size / (1024 * 1024)
         await update.message.reply_text(
             f"❌ Архив весит <b>{size_mb:.1f} МБ</b> — Telegram Bot API не позволяет ботам скачивать файлы тяжелее <b>20 МБ</b>.\n"
-            f"Уменьши архив (удали часть фото из папки <code>refs/</code> или пережми их) и отправь ZIP снова.",
+            f"Уменьши архив и отправь ZIP снова.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1593,11 +1673,10 @@ async def handle_zip_restore(update: Update, context: ContextTypes.DEFAULT_TYPE)
     load_state()
     await save_state()
     await update.message.reply_text(
-        f"✅ <b>Бэкап полностью восстановлен!</b>\n"
-        f"Загружено персонажей: <b>{len(STATE['refs'])}</b> (файлов: {restored_files}).\n\n"
-        + format_status_summary(),
+        f"✅ <b>Бэкап восстановлен!</b> Персонажей: <b>{len(STATE['refs'])}</b> (файлов: {restored_files}).\n\n"
+        + format_main_menu_text(),
         parse_mode=ParseMode.HTML,
-        reply_markup=settings_inline_keyboard(),
+        reply_markup=main_menu_keyboard(),
     )
 
 
@@ -1647,9 +1726,8 @@ async def process_image_batch(
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
-                f"🖼 Принято временных референсов: <b>{len(TEMP_REFS)}</b>{extra_note}.\n"
-                f"Теперь отправь текстовый промпт — запущу генерацию!\n"
-                f"<i>Чтобы сбросить временные фото, нажми /clear.</i>"
+                f"🖼 Принято временных рефов: <b>{len(TEMP_REFS)}</b>{extra_note}.\n"
+                f"Теперь отправь промпт текстом — запущу генерацию! <i>(Сбросить: /clear)</i>"
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -1743,7 +1821,7 @@ async def handle_photo_or_image_doc(update: Update, context: ContextTypes.DEFAUL
 
 
 # =========================
-# ОБРАБОТКА ТЕКСТА И КНОПОК МЕНЮ
+# ОБРАБОТКА ТЕКСТА
 # =========================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_allowed(update):
@@ -1754,43 +1832,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     text = msg.text.strip()
 
-    if text == BTN_MODE_GEN:
-        STATE["mode"] = "gen"
-        await save_state()
-        await msg.reply_text(
-            "🎨 Включён режим <b>«Генерация фото»</b>.\n"
-            "Отправляй промпт (или фото/альбом до 10 шт. с подписью или без).",
-            parse_mode=ParseMode.HTML,
-            reply_markup=settings_inline_keyboard(),
-        )
+    # Поддержка старых кнопок нижней клавиатуры, если нажать до /start
+    if text == "🎨 Генерация фото":
+        await cmd_gen(update, context)
         return
-
-    if text == BTN_MODE_PROMPT:
-        STATE["mode"] = "prompt"
-        await save_state()
-        w_lbl = WRITER_MODELS[STATE["writer"]]["label"]
-        e_lbl = TARGET_ENGINES[STATE["target_engine"]]
-        await msg.reply_text(
-            f"✍️ Включён режим <b>«Промпт по фото (для канала)»</b>.\n"
-            f"Сейчас пишет: <b>{w_lbl}</b> → <b>{e_lbl}</b> ({STATE['prompt_lang'].upper()}).\n"
-            f"Присылай фото-референс (при желании с короткой пометкой в подписи).",
-            parse_mode=ParseMode.HTML,
-            reply_markup=settings_inline_keyboard(),
-        )
+    if text == "✍️ Промпт по фото":
+        await cmd_prompt(update, context)
         return
-
-    if text == BTN_REFS:
+    if text == "👤 Персонажи":
         await cmd_refs(update, context)
         return
-
-    if text == BTN_SETTINGS:
+    if text == "⚙️ Настройки":
         await cmd_menu(update, context)
         return
 
     if STATE["mode"] == "prompt":
         await msg.reply_text(
-            "✍️ Сейчас включён режим <b>«Промпт по фото»</b> — отправь картинку-референс (можно с подписью).\n"
-            "Или переключись на «🎨 Генерация фото», если хочешь рисовать по этому тексту.",
+            "✍️ Сейчас включён режим <b>«Промпт по фото»</b> — отправь картинку-референс.\n"
+            "Чтобы рисовать по этому тексту, переключи режим в <b>«≡ Меню» → /gen</b>.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1830,70 +1889,155 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data or ""
     chat_id = query.message.chat_id
 
-    if data.startswith("set:"):
-        parts = data.split(":")
-        action = parts[1]
-        val = parts[2]
+    # Навигация по экранам внутри одного сообщения
+    if data.startswith("nav:"):
+        target = data.split(":", 1)[1]
+        if target == "close":
+            await query.answer()
+            try:
+                await query.message.delete()
+            except Exception:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
 
-        if action == "model" and val in IMAGE_MODELS:
-            STATE["image_model"] = val
-            await query.answer(f"Модель: {IMAGE_MODELS[val]['label']}")
-        elif action == "ratio" and val in ASPECT_RATIOS:
-            STATE["aspect_ratio"] = val
-            await query.answer(f"Формат: {val}")
-        elif action == "toggle":
-            if val == "count":
-                STATE["count"] = 1 if STATE["count"] == 2 else 2
-                await query.answer(f"Количество: x{STATE['count']} фото")
-            elif val == "png":
-                STATE["auto_png"] = not STATE["auto_png"]
-                await query.answer(f"+PNG файл: {'ВКЛ' if STATE['auto_png'] else 'ВЫКЛ'}")
-            elif val == "writer":
-                STATE["writer"] = "gpt" if STATE["writer"] == "gemini" else "gemini"
-                await query.answer(f"Пишет: {WRITER_MODELS[STATE['writer']]['label']}")
-            elif val == "engine":
-                STATE["target_engine"] = "gpt" if STATE["target_engine"] == "nb" else "nb"
-                if STATE["target_engine"] == "nb":
-                    STATE["prompt_lang"] = "en"
-                await query.answer(f"Стиль: {TARGET_ENGINES[STATE['target_engine']]}")
-            elif val == "lang":
-                STATE["prompt_lang"] = "ru" if STATE["prompt_lang"] == "en" else "en"
-                await query.answer(f"Язык промпта: {STATE['prompt_lang'].upper()}")
+        if target == "main":
+            await query.answer()
+            await safe_edit(query, format_main_menu_text(), main_menu_keyboard())
+            return
 
-        await save_state()
-        await safe_edit(query, format_status_summary(), settings_inline_keyboard())
-        return
+        if target == "gen":
+            STATE["mode"] = "gen"
+            await save_state()
+            await query.answer("Режим: Генерация фото")
+            await safe_edit(query, format_gen_screen_text(), gen_settings_keyboard())
+            return
 
-    if data == "open:settings":
-        await query.answer()
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=format_status_summary(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=settings_inline_keyboard(),
-        )
-        return
+        if target == "prompt":
+            STATE["mode"] = "prompt"
+            await save_state()
+            await query.answer("Режим: Промпт по фото")
+            await safe_edit(query, format_prompt_screen_text(), prompt_settings_keyboard())
+            return
 
-    if data == "open:refs":
-        await query.answer()
-        if not STATE["refs"]:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="👤 Персонажей пока нет. Пришли фото с подписью <code>/addref Имя</code>.",
-                parse_mode=ParseMode.HTML,
+        if target == "pr_ratio":
+            await query.answer()
+            await safe_edit(
+                query,
+                "📐 <b>Выбери формат кадра для промпта:</b>",
+                prompt_ratio_keyboard(),
             )
             return
-        sel_cnt = len(STATE["selected_refs"])
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"👤 <b>Постоянные персонажи</b> (выбрано: {sel_cnt})\nОтметь нужных героев галочками:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=refs_inline_keyboard(),
-        )
+
+        if target == "refs":
+            await query.answer()
+            await safe_edit(query, format_refs_screen_text(), refs_inline_keyboard())
+            return
+
+    # Открытие панели новым сообщением (кнопки под готовыми фото и промптами)
+    if data.startswith("open:"):
+        target = data.split(":", 1)[1]
+        await query.answer()
+        if target == "gen":
+            STATE["mode"] = "gen"
+            await save_state()
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_gen_screen_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=gen_settings_keyboard(),
+            )
+        elif target == "prompt":
+            STATE["mode"] = "prompt"
+            await save_state()
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_prompt_screen_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=prompt_settings_keyboard(),
+            )
+        elif target == "refs":
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_refs_screen_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=refs_inline_keyboard(),
+            )
         return
 
+    # Изменение настроек (maxsplit=2 сохраняет двоеточие внутри "1:1", "9:16" и т.д.)
+    if data.startswith("set:"):
+        parts = data.split(":", 2)
+        if len(parts) < 3:
+            await query.answer()
+            return
+        action, val = parts[1], parts[2]
+
+        # Настройки экрана «Генерация фото»
+        if action == "model" and val in IMAGE_MODELS:
+            STATE["image_model"] = val
+            await save_state()
+            await query.answer(f"Модель: {IMAGE_MODELS[val]['label']}")
+            await safe_edit(query, format_gen_screen_text(), gen_settings_keyboard())
+            return
+
+        if action == "ratio" and val in ASPECT_RATIOS:
+            STATE["aspect_ratio"] = val
+            await save_state()
+            await query.answer(f"Формат: {val}")
+            await safe_edit(query, format_gen_screen_text(), gen_settings_keyboard())
+            return
+
+        if action == "toggle" and val == "count":
+            STATE["count"] = 1 if STATE["count"] == 2 else 2
+            await save_state()
+            await query.answer(f"Количество: x{STATE['count']} фото")
+            await safe_edit(query, format_gen_screen_text(), gen_settings_keyboard())
+            return
+
+        if action == "toggle" and val == "png":
+            STATE["auto_png"] = not STATE["auto_png"]
+            await save_state()
+            await query.answer(f"+PNG: {'ВКЛ' if STATE['auto_png'] else 'ВЫКЛ'}")
+            await safe_edit(query, format_gen_screen_text(), gen_settings_keyboard())
+            return
+
+        # Настройки экрана «Промпт по фото»
+        if action == "writer" and val in WRITER_MODELS:
+            STATE["writer"] = val
+            await save_state()
+            await query.answer(f"Пишет: {WRITER_MODELS[val]['label']}")
+            await safe_edit(query, format_prompt_screen_text(), prompt_settings_keyboard())
+            return
+
+        if action == "engine" and val in TARGET_ENGINES:
+            STATE["target_engine"] = val
+            if val == "nb":
+                STATE["prompt_lang"] = "en"
+            await save_state()
+            await query.answer(f"Под: {TARGET_ENGINES[val]}")
+            await safe_edit(query, format_prompt_screen_text(), prompt_settings_keyboard())
+            return
+
+        if action == "toggle" and val == "lang":
+            STATE["prompt_lang"] = "ru" if STATE["prompt_lang"] == "en" else "en"
+            await save_state()
+            await query.answer(f"Язык: {STATE['prompt_lang'].upper()}")
+            await safe_edit(query, format_prompt_screen_text(), prompt_settings_keyboard())
+            return
+
+        if action == "pr_ratio" and val in ASPECT_RATIOS:
+            STATE["aspect_ratio"] = val
+            await save_state()
+            await query.answer(f"Формат: {val}")
+            await safe_edit(query, format_prompt_screen_text(), prompt_settings_keyboard())
+            return
+
+    # Персонажи
     if data.startswith("ref:"):
-        parts = data.split(":")
+        parts = data.split(":", 2)
         sub = parts[1]
         if sub == "tog" and len(parts) == 3:
             rid = parts[2]
@@ -1909,14 +2053,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await save_state()
             await query.answer("Выбор снят")
 
-        sel_cnt = len(STATE["selected_refs"])
-        await safe_edit(
-            query,
-            f"👤 <b>Постоянные персонажи</b> (выбрано: {sel_cnt})\nОтметь нужных героев галочками:",
-            refs_inline_keyboard(),
-        )
+        await safe_edit(query, format_refs_screen_text(), refs_inline_keyboard())
         return
 
+    # Кнопки под результатами генерации
     if data.startswith("gen:"):
         _, sub, item_id = data.split(":", 2)
         if sub == "png":
@@ -1944,6 +2084,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
 
+    # Кнопки под готовым промптом
     if data.startswith("pr:"):
         _, sub, pid = data.split(":", 2)
         entry = PROMPT_CACHE.get(pid)
@@ -2012,8 +2153,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # =========================
-# ГЛОБАЛЬНЫЙ ОБРАБОТЧИК ОШИБОК
+# НАСТРОЙКА СИСТЕМНОГО «≡ МЕНЮ» И ОШИБКИ
 # =========================
+async def post_init(app: Application) -> None:
+    commands = [
+        BotCommand("menu", "🏠 Главное меню"),
+        BotCommand("gen", "🎨 Режим: Генерация фото"),
+        BotCommand("prompt", "✍️ Режим: Промпт по фото"),
+        BotCommand("refs", "👤 Персонажи"),
+        BotCommand("backup", "📦 Скачать ZIP-бэкап"),
+        BotCommand("clear", "🧹 Очистить временные рефы"),
+    ]
+    await app.bot.set_my_commands(commands)
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    logger.info("Bot commands & menu button configured.")
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.exception("Unhandled error: %s", context.error)
     if isinstance(update, Update) and update.effective_chat:
@@ -2043,11 +2198,14 @@ def main() -> None:
         Application.builder()
         .token(TELEGRAM_TOKEN)
         .concurrent_updates(True)
+        .post_init(post_init)
         .build()
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("gen", cmd_gen))
+    app.add_handler(CommandHandler("prompt", cmd_prompt))
     app.add_handler(CommandHandler("refs", cmd_refs))
     app.add_handler(CommandHandler("addref", cmd_addref_reply))
     app.add_handler(CommandHandler("delref", cmd_delref))
