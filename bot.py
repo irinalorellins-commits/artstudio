@@ -164,10 +164,12 @@ TEMP_REFS: List[bytes] = []
 BATCH_CACHE: OrderedDict[str, List[bytes]] = OrderedDict()
 GEN_CACHE: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 PROMPT_CACHE: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+PROMPT_MSG_MAP: OrderedDict[int, str] = OrderedDict()  # telegram message_id -> pid
+LAST_PROMPT_ID: Optional[str] = None
 ALBUM_BUFFER: Dict[str, Dict[str, Any]] = {}
 
 
-def cache_put(cache: OrderedDict, key: str, value: Any, max_items: int = 5) -> None:
+def cache_put(cache: OrderedDict, key: Any, value: Any, max_items: int = 5) -> None:
     cache[key] = value
     cache.move_to_end(key)
     while len(cache) > max_items:
@@ -276,6 +278,22 @@ def clean_prompt_text(text: str) -> str:
     t = re.sub(r"\s*--(?:ar|v|style|stylize|chaos|no|q|s|seed)\s+\S+", "", t, flags=re.IGNORECASE)
     t = re.sub(r"^(?:Prompt|Промпт)\s*:\s*", "", t, flags=re.IGNORECASE)
     return t.strip()
+
+
+def looks_like_pasted_prompt(text: str) -> bool:
+    """Определяет, вставил ли пользователь целый готовый промпт (вместе с просьбой отредактировать)."""
+    low = text.lower()
+    markers = (
+        "preserve the exact appearance",
+        "сохрани точную внешность",
+        "subject & pose:",
+        "attire & footwear:",
+        "environment, lighting & camera:",
+        "framing & pose geometry",
+    )
+    if any(m in low for m in markers):
+        return True
+    return len(text) >= 450
 
 
 def detect_mime(img_bytes: bytes) -> str:
@@ -718,7 +736,7 @@ async def generate_one_image_with_fallback(
 
 
 # =========================
-# РЕЖИМ B: ГЕНЕРАТОР ПРОМПТОВ ПО ФОТО
+# РЕЖИМ B: ГЕНЕРАТОР И РЕДАКТОР ПРОМПТОВ
 # =========================
 def build_prompt_writer_system_instruction(target_engine: str, lang: str, ratio_key: str) -> str:
     ratio_desc = ASPECT_RATIOS[ratio_key]["desc"]
@@ -733,7 +751,8 @@ def build_prompt_writer_system_instruction(target_engine: str, lang: str, ratio_
             "Exact tattoo rule to include in the opening paragraph: "
             "«Сохрани только те татуировки, которые видны на загруженном референсе, — остальную кожу оставь чистой, не добавляя новых татуировок.»\n"
             "Never describe facial features, eye color, hair color, or skin tone of the model in the example — always link to the reference "
-            "(e.g. «соответствуя естественному цвету волос и тону кожи с референс-изображения»).\n"
+            "(e.g. «соответствуя естественному цвету волос и тону кожи с референс-изображения»). "
+            "For men, explicitly preserve their exact natural haircut/hairstyle shape from the reference image.\n"
             "Strictly preserve real body build and proportions from the reference without exaggerating curves or idealizing anatomy "
             "(«строго сохраняя естественное, реальное телосложение и пропорции с референс-изображения без преувеличения форм и идеализации анатомии»). "
             "NEVER use words like «пышные формы», «песочные часы», «фигуристая», curvy, voluptuous, hourglass."
@@ -749,7 +768,8 @@ def build_prompt_writer_system_instruction(target_engine: str, lang: str, ratio_
             "\"Keep only the exact visible tattoos from the uploaded reference image—keep all other skin clean without adding new tattoos.\" "
             "(Use plural \"uploaded reference images\" for 2+ people.)\n"
             "NEVER describe facial features, eye color, hair color, or skin tone of the example model — always link to natural traits from the reference "
-            "(e.g. \"matching their natural hair color and skin tone from the reference image\").\n"
+            "(e.g. \"matching their natural hair color and skin tone from the reference image\"). "
+            "For men, explicitly instruct to keep their exact natural haircut shape and hair texture from their reference image.\n"
             "Strictly preserve real body build and proportions: explicitly write \"strictly maintaining exact natural, realistic body build and proportions "
             "from the reference image without exaggerating curves or idealizing anatomy\" (adapted for plural if 2+ people). "
             "FORBIDDEN words: curvy, voluptuous, hourglass."
@@ -778,14 +798,30 @@ def build_prompt_writer_system_instruction(target_engine: str, lang: str, ratio_
             "- NEVER include Midjourney flags like --ar."
         )
 
+    editorial_safety_rules = (
+        "API-COMPLIANT HIGH-FASHION TERMINOLOGY (VERY IMPORTANT):\n"
+        "- Image generation APIs automatically reject prompts containing certain trigger words (e.g., lingerie, underwear, bra, demi bra, panties, "
+        "garter belt, thigh-high stockings, sheer mesh, see-through, transparent fabric, boudoir, naked, nude, bare chest/skin, provocative, seductive).\n"
+        "- NEVER use those trigger words. At the same time, DO NOT make the styling frumpy, bulky, or overly covered-up.\n"
+        "- Preserve the EXACT glamorous, chic, fitted editorial mood, silhouette, open shoulders, draping, and color palette by translating styling into "
+        "authentic runway and couture fashion terms:\n"
+        "  * Instead of lingerie/bra/corset underwear -> 'structured couture bustier corset mini dress', 'vintage-inspired silk satin slip dress', "
+        "'floral-lace couture bodice over opaque satin lining', 'fitted satin evening bodysuit with tailored mini hemline', 'couture basque-waist corset gown'.\n"
+        "  * Instead of garter belt / stockings -> 'tailored scalloped lace hemline at the upper thigh' or 'sheer evening hosiery' (or omit clips).\n"
+        "  * Instead of boudoir -> 'glamorous editorial studio', 'luxury vintage hotel suite', 'cinematic dressing room'.\n"
+        "  * Instead of bare/naked/seductive -> 'open-shoulder', 'off-the-shoulder', 'poised magnetic editorial gaze', 'confident high-fashion poise'."
+    )
+
     return (
         "You are an elite visual director and universal AI prompt engineer for a curated Telegram prompt channel.\n"
-        "Your task: analyze the provided reference photo(s) and write a UNIVERSAL, copy-paste-ready prompt so ANY user can upload their own photo as a reference and recreate this exact scene, mood, pose, styling, lighting, and photographic quality.\n\n"
+        "Your task: analyze the provided reference photo(s) OR refine an existing prompt per the user's instructions, producing a UNIVERSAL, "
+        "copy-paste-ready prompt so ANY user can upload their own photo as a reference and recreate this exact scene, mood, pose, styling, lighting, and photographic quality.\n\n"
         f"{lang_rules}\n\n"
         f"{engine_rules}\n\n"
+        f"{editorial_safety_rules}\n\n"
         "STRICT OUTPUT RULES:\n"
         "- NEVER include a 'Negative:' or 'Negative prompt:' section. Express every quality requirement positively.\n"
-        "- Output ONLY the final prompt text itself. No greetings, no explanations, no markdown code fences (```), no title.\n"
+        "- Output ONLY the final prompt text itself. No greetings, no explanations, no commentary, no markdown code fences (```), no title.\n"
         "- Keep total length rich and detailed (around 1600–3200 characters, strictly under 3600 characters so it fits cleanly in one Telegram code block)."
     )
 
@@ -798,15 +834,48 @@ async def generate_universal_prompt(
     lang: str,
     ratio_key: str,
     existing_prompt: Optional[str] = None,
+    edit_instruction: Optional[str] = None,
+    soften_filters: bool = False,
+    raw_user_message: Optional[str] = None,
 ) -> Tuple[str, str]:
-    """Вызывает Gemini или GPT (со страховкой от temperature/400 и fallback) для написания универсального промпта."""
+    """Вызывает Gemini или GPT (со страховкой от temperature/400 и fallback) для написания или правки промпта."""
     system_prompt = build_prompt_writer_system_instruction(target_engine, lang, ratio_key)
 
     user_parts: List[Dict[str, Any]] = []
-    if existing_prompt:
+
+    if raw_user_message:
+        instruction = (
+            "The user sent an existing prompt together with their edit request in one message.\n"
+            "Carefully apply their requested changes while preserving the core concept, pose, mood, lighting, framing, "
+            "and all system rules (exact appearance preservation, realistic body proportions, tattoo rule, API-compliant high-fashion terminology, "
+            "no Negative block, no --ar flags).\n"
+            "If they ask to soften for API filters, do NOT turn the look conservative or bulky—preserve the chic glamorous silhouette, "
+            "open shoulders, and couture aesthetic using safe runway/editorial garment wording.\n\n"
+            f"User message:\n{raw_user_message}"
+        )
+    elif soften_filters and existing_prompt:
+        instruction = (
+            "TASK: Soften ONLY the filter-triggering wording in the prompt below so it passes Google Gemini/NanoBanana and OpenAI GPT Image "
+            "safety filters smoothly, WITHOUT breaking the original concept, glamorous mood, pose, framing, lighting, or stylish fitted silhouette.\n"
+            "CRITICAL: Do NOT make the outfit conservative, frumpy, or overly covered-up! Keep open shoulders, fitted couture lines, lace/satin aesthetic, "
+            "fur draping, and magnetic editorial energy—simply replace trigger words (like lingerie, bra, sheer/see-through, garter belt, stockings, boudoir, bare) "
+            "with elegant high-fashion couture equivalents (structured couture bustier corset mini dress, opaque satin lining under floral lace, silk satin slip dress, tailored basque waist).\n"
+            "Keep every other detail (pose, hand placement, hair, makeup, accessories, backdrop, lighting, camera) identical.\n\n"
+            f"Prompt to soften:\n{existing_prompt}"
+        )
+    elif edit_instruction and existing_prompt:
+        instruction = (
+            "TASK: Edit the existing prompt below strictly according to the user's request.\n"
+            "Keep everything the user did NOT ask to change intact (including the structure, pose, lighting, camera, appearance/body-build/tattoo rules, "
+            "and API-compliant high-fashion wording). If the user asks to soften censorship/filters, preserve the chic glamorous silhouette and concept "
+            "without making the outfit conservative or bulky.\n\n"
+            f"User edit request:\n{edit_instruction}\n\n"
+            f"Existing prompt:\n{existing_prompt}"
+        )
+    elif existing_prompt:
         instruction = (
             "Rewrite and adapt the following prompt strictly following all system rules for the target engine and language, "
-            "while staying faithful to the reference image(s)."
+            "while staying faithful to the reference image(s) and keeping API-compliant high-fashion wording."
         )
         if user_wish:
             instruction += f"\nUser additional note: {user_wish}"
@@ -939,7 +1008,9 @@ def format_prompt_screen_text() -> str:
         f"✍️ <b>Промпт по фото (для канала)</b>\n\n"
         f"Пишет: <b>{writer_lbl}</b> · Под: <b>{eng_lbl}</b>\n"
         f"Язык: <b>{lang_lbl}</b> · Формат: <b>{STATE['aspect_ratio']}</b>\n\n"
-        f"<i>Отправь фото-референс (при желании добавь короткое пожелание в подписи).</i>"
+        f"<i>• Пришли фото-референс (можно с пожеланием в подписи).\n"
+        f"• Чтобы поправить последний промпт — просто напиши правку текстом в чат (или ответь на него).\n"
+        f"• Можно также вставить готовый промпт + написать, что в нём заменить.</i>"
     )
 
 
@@ -1091,6 +1162,9 @@ def prompt_inline_keyboard(pid: str, cur_writer: str, cur_engine: str) -> Inline
         [
             InlineKeyboardButton("🧪 Тест на выбранных", callback_data=f"pr:test:{pid}"),
             InlineKeyboardButton("🎨 С нуля", callback_data=f"pr:scratch:{pid}"),
+        ],
+        [
+            InlineKeyboardButton("🛡 Смягчить под фильтры", callback_data=f"pr:safe:{pid}"),
         ],
         [
             InlineKeyboardButton(f"🔄 Через {other_writer}", callback_data=f"pr:rw:{pid}"),
@@ -1283,7 +1357,9 @@ async def send_formatted_prompt(
     ratio_key: str,
     ref_images: List[bytes],
     user_wish: str,
+    title_prefix: str = "✍️ Готовый промпт",
 ) -> None:
+    global LAST_PROMPT_ID
     pid = uuid.uuid4().hex[:8]
     cache_put(
         PROMPT_CACHE,
@@ -1299,12 +1375,13 @@ async def send_formatted_prompt(
         },
         max_items=5,
     )
+    LAST_PROMPT_ID = pid
 
     eng_lbl = TARGET_ENGINES[target_engine]
     lang_lbl = "EN" if lang == "en" else "RU"
     header = (
-        f"✍️ <b>Готовый промпт</b> ({html.escape(writer_used_label)} → {eng_lbl} · {lang_lbl} · {ratio_key})\n"
-        f"<i>Нажми на код, чтобы скопировать одним тапом:</i>\n\n"
+        f"<b>{html.escape(title_prefix)}</b> ({html.escape(writer_used_label)} → {eng_lbl} · {lang_lbl} · {ratio_key})\n"
+        f"<i>Нажми на код, чтобы скопировать. Хочешь что-то поправить — просто напиши правку в чат:</i>\n\n"
     )
     kb = prompt_inline_keyboard(pid, writer_key, target_engine)
 
@@ -1312,12 +1389,13 @@ async def send_formatted_prompt(
     full_msg = f"{header}<pre><code>{escaped}</code></pre>"
 
     if len(full_msg) <= 4050:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=chat_id,
             text=full_msg,
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
+        cache_put(PROMPT_MSG_MAP, sent.message_id, pid, max_items=10)
     else:
         await context.bot.send_message(chat_id=chat_id, text=header.strip(), parse_mode=ParseMode.HTML)
         chunks: List[str] = []
@@ -1331,12 +1409,13 @@ async def send_formatted_prompt(
         if buf.strip():
             chunks.append(buf.strip())
         for i, ch in enumerate(chunks):
-            await context.bot.send_message(
+            sent = await context.bot.send_message(
                 chat_id=chat_id,
                 text=f"<pre><code>{html.escape(ch)}</code></pre>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb if i == len(chunks) - 1 else None,
             )
+            cache_put(PROMPT_MSG_MAP, sent.message_id, pid, max_items=10)
 
 
 async def run_prompt_writing(
@@ -1348,6 +1427,9 @@ async def run_prompt_writing(
     target_engine: Optional[str] = None,
     lang: Optional[str] = None,
     existing_prompt: Optional[str] = None,
+    edit_instruction: Optional[str] = None,
+    soften_filters: bool = False,
+    raw_user_message: Optional[str] = None,
 ) -> None:
     w_key = writer_key or STATE["writer"]
     e_key = target_engine or STATE["target_engine"]
@@ -1356,9 +1438,20 @@ async def run_prompt_writing(
 
     w_lbl = WRITER_MODELS[w_key]["label"]
     e_lbl = TARGET_ENGINES[e_key]
+
+    if soften_filters:
+        status_text = f"🛡 Смягчаю формулировки под фильтры через <b>{w_lbl}</b> (сохраняя концепцию и силуэт)..."
+        title_prefix = "🛡 Промпт смягчён под фильтры"
+    elif edit_instruction or raw_user_message:
+        status_text = f"✏️ Правлю промпт через <b>{w_lbl}</b> под <b>{e_lbl}</b>..."
+        title_prefix = "✏️ Обновлённый промпт"
+    else:
+        status_text = f"✍️ Анализирую референс через <b>{w_lbl}</b> под <b>{e_lbl}</b> ({l_key.upper()})..."
+        title_prefix = "✍️ Готовый промпт"
+
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
-        text=f"✍️ Анализирую референс через <b>{w_lbl}</b> под <b>{e_lbl}</b> ({l_key.upper()})...",
+        text=status_text,
         parse_mode=ParseMode.HTML,
     )
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -1372,6 +1465,9 @@ async def run_prompt_writing(
             lang=l_key,
             ratio_key=ratio_key,
             existing_prompt=existing_prompt,
+            edit_instruction=edit_instruction,
+            soften_filters=soften_filters,
+            raw_user_message=raw_user_message,
         )
     except Exception as exc:
         try:
@@ -1380,7 +1476,7 @@ async def run_prompt_writing(
             pass
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"❌ Ошибка при написании промпта ({w_lbl}):\n<code>{html.escape(short_err(exc))}</code>",
+            text=f"❌ Ошибка при работе с промптом ({w_lbl}):\n<code>{html.escape(short_err(exc))}</code>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1401,6 +1497,7 @@ async def run_prompt_writing(
         ratio_key=ratio_key,
         ref_images=ref_images,
         user_wish=user_wish,
+        title_prefix=title_prefix,
     )
 
 
@@ -1410,9 +1507,8 @@ async def run_prompt_writing(
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_allowed(update):
         return
-    # Убираем старую нижнюю клавиатуру, если она осталась от прошлой версии
-    clean_msg = await update.message.reply_text(
-        "Привет! 💛 Все разделы теперь в синей кнопке <b>«≡ Меню»</b> слева от поля ввода.",
+    await update.message.reply_text(
+        "Привет! 💛 Все разделы — в синей кнопке <b>«≡ Меню»</b> слева от поля ввода.",
         parse_mode=ParseMode.HTML,
         reply_markup=ReplyKeyboardRemove(),
     )
@@ -1421,7 +1517,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(),
     )
-    _ = clean_msg
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1821,7 +1916,7 @@ async def handle_photo_or_image_doc(update: Update, context: ContextTypes.DEFAUL
 
 
 # =========================
-# ОБРАБОТКА ТЕКСТА
+# ОБРАБОТКА ТЕКСТА (ГЕНЕРАЦИЯ + ЖИВОЙ РЕДАКТОР ПРОМПТОВ)
 # =========================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_allowed(update):
@@ -1846,14 +1941,75 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await cmd_menu(update, context)
         return
 
+    # РЕЖИМ B: Живое общение и правка промптов текстом
     if STATE["mode"] == "prompt":
+        # 1) Проверяем, не ответил ли пользователь реплаем на конкретный промпт
+        target_entry = None
+        if msg.reply_to_message:
+            replied_pid = PROMPT_MSG_MAP.get(msg.reply_to_message.message_id)
+            if replied_pid and replied_pid in PROMPT_CACHE:
+                target_entry = PROMPT_CACHE[replied_pid]
+            elif msg.reply_to_message.text and looks_like_pasted_prompt(msg.reply_to_message.text):
+                # Если промпт уже вылетел из кэша, но висит в чате — забираем текст прямо из реплая
+                await run_prompt_writing(
+                    chat_id=msg.chat_id,
+                    context=context,
+                    ref_images=[],
+                    user_wish="",
+                    existing_prompt=clean_prompt_text(msg.reply_to_message.text),
+                    edit_instruction=text,
+                )
+                return
+
+        if target_entry:
+            await run_prompt_writing(
+                chat_id=msg.chat_id,
+                context=context,
+                ref_images=target_entry["ref_images"],
+                user_wish=target_entry["user_wish"],
+                writer_key=STATE["writer"],
+                target_engine=target_entry["engine"],
+                lang=target_entry["lang"],
+                existing_prompt=target_entry["prompt"],
+                edit_instruction=text,
+            )
+            return
+
+        # 2) Если пользователь вставил целый промпт + просьбу его исправить/смягчить в одном сообщении
+        if looks_like_pasted_prompt(text):
+            await run_prompt_writing(
+                chat_id=msg.chat_id,
+                context=context,
+                ref_images=[],
+                user_wish="",
+                raw_user_message=text,
+            )
+            return
+
+        # 3) Иначе правим самый последний сгенерированный промпт
+        if LAST_PROMPT_ID and LAST_PROMPT_ID in PROMPT_CACHE:
+            entry = PROMPT_CACHE[LAST_PROMPT_ID]
+            await run_prompt_writing(
+                chat_id=msg.chat_id,
+                context=context,
+                ref_images=entry["ref_images"],
+                user_wish=entry["user_wish"],
+                writer_key=STATE["writer"],
+                target_engine=entry["engine"],
+                lang=entry["lang"],
+                existing_prompt=entry["prompt"],
+                edit_instruction=text,
+            )
+            return
+
         await msg.reply_text(
-            "✍️ Сейчас включён режим <b>«Промпт по фото»</b> — отправь картинку-референс.\n"
-            "Чтобы рисовать по этому тексту, переключи режим в <b>«≡ Меню» → /gen</b>.",
+            "✍️ В режиме <b>«Промпт по фото»</b> отправь картинку-референс — или вставь готовый промпт вместе с тем, что нужно в нём поправить.\n"
+            "Чтобы рисовать фото по тексту, переключись в <b>«≡ Меню» → /gen</b>.",
             parse_mode=ParseMode.HTML,
         )
         return
 
+    # РЕЖИМ A: Генерация фото
     named_refs = get_selected_ref_items()
     extra_refs = list(TEMP_REFS)
     TEMP_REFS.clear()
@@ -1936,7 +2092,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await safe_edit(query, format_refs_screen_text(), refs_inline_keyboard())
             return
 
-    # Открытие панели новым сообщением (кнопки под готовыми фото и промптами)
+    # Открытие панели новым сообщением
     if data.startswith("open:"):
         target = data.split(":", 1)[1]
         await query.answer()
@@ -1975,7 +2131,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         action, val = parts[1], parts[2]
 
-        # Настройки экрана «Генерация фото»
         if action == "model" and val in IMAGE_MODELS:
             STATE["image_model"] = val
             await save_state()
@@ -2004,7 +2159,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await safe_edit(query, format_gen_screen_text(), gen_settings_keyboard())
             return
 
-        # Настройки экрана «Промпт по фото»
         if action == "writer" and val in WRITER_MODELS:
             STATE["writer"] = val
             await save_state()
@@ -2089,7 +2243,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         _, sub, pid = data.split(":", 2)
         entry = PROMPT_CACHE.get(pid)
         if not entry:
-            await query.answer("Этот промпт уже выгружен из памяти — скопируй его из блока кода выше.", show_alert=True)
+            await query.answer("Этот промпт выгружен из кэша — просто ответь на него (реплаем) с нужной правкой!", show_alert=True)
             return
 
         if sub == "test":
@@ -2116,6 +2270,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 named_refs=[],
                 extra_refs=[],
                 force_no_refs=True,
+            )
+            return
+
+        if sub == "safe":
+            await query.answer("Смягчаю формулировки под фильтры...")
+            await run_prompt_writing(
+                chat_id=chat_id,
+                context=context,
+                ref_images=entry["ref_images"],
+                user_wish=entry["user_wish"],
+                writer_key=entry["writer"],
+                target_engine=entry["engine"],
+                lang=entry["lang"],
+                existing_prompt=entry["prompt"],
+                soften_filters=True,
             )
             return
 
